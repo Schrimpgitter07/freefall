@@ -103,6 +103,26 @@ async def aclose_all() -> None:
         await _clients.pop(key)[1].aclose()
 
 
+async def reset(base_url: str = "") -> None:
+    """Drop this loop's pooled client(s) so the next call opens fresh
+    connections. After sleep, Wi-Fi or VPN changes, idle pooled sockets can be
+    dead without an error; a retry that reuses the same pool can sit on the
+    next dead connection until the task times out (public #3502). With a
+    base_url only that pool is dropped; otherwise all of this loop's pools."""
+    loop = asyncio.get_running_loop()
+    keys = [
+        k
+        for k, (owner, _) in _clients.items()
+        if owner is loop and (not base_url or k == base_url)
+    ]
+    for key in keys:
+        c = _clients.pop(key)[1]
+        try:
+            await c.aclose()
+        except Exception:
+            pass
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
