@@ -13428,6 +13428,16 @@ class Brain:
                         f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
                     )
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+                    # A retry must not sit on the next dead pooled connection:
+                    # after sleep or a network change, drop this provider's
+                    # pool so the retry opens a fresh connection (#3502).
+                    try:
+                        from ..providers import _http as _http_pool
+
+                        base = getattr(self.provider, "base_url", "") or ""
+                        await _http_pool.reset(base if isinstance(base, str) else "")
+                    except Exception:
+                        pass
                     await self._blip_sleep(wait)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
