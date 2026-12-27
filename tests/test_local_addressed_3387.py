@@ -71,6 +71,12 @@ def test_the_held_out_set_stays_where_it_was():
         ("The shop is busy today.", False),
         ("Bring up the shop page.", True),
         ("James, can you proofread the first paragraph?", False),
+        # public #3486: the dot inside a file or site name is not a sentence end
+        ("Open report.pdf", True),
+        ("Open github.com", True),
+        ("Go to amazon.com.", True),
+        ("Send budget.xlsx to Anna", True),
+        ("Rename notes.txt before you upload it", False),
     ],
 )
 def test_the_issue_table(text, accepted):
