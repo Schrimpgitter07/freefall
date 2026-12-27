@@ -347,6 +347,30 @@ _SENTENCE = re.compile(r"[^.?!;]+")
 # Words in any script, so "Ольга, close the window" keeps its name.
 _WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?|,")
 
+# A file or site name is one thing on the computer, not two sentences around
+# its dot (public #3486: "Open report.pdf", "Open github.com"). Only common
+# endings are listed: "it", "now", "so" and "do" are TLDs too, but
+# "late.Do" is two sentences that lost their space.
+_FILE_EXTENSIONS = frozenset(
+    "pdf txt doc docx xls xlsx ppt pptx csv md json xml yaml yml html htm png jpg jpeg gif svg webp "
+    "zip tar gz 7z rar mp3 mp4 wav mov avi mkv py js ts tsx jsx sh exe msi dmg appimage deb rpm iso "
+    "log ini cfg toml conf tex epub odt ods odp rb go rs java c h cpp hpp cs php sql db sqlite bak".split()
+)
+_SITE_ENDINGS = frozenset(
+    "com org net edu gov mil info biz online site shop store app dev ai io co de at ch uk fr nl eu me tv xyz".split()
+)
+_FILE_OR_SITE = re.compile(r"\b[\w-]+\.([A-Za-z]{2,10})\b(?:/\S*)?", re.IGNORECASE)
+
+
+def _name_as_context(match: re.Match[str]) -> str:
+    """Replace a file or site name with what it names on the computer."""
+    ending = match.group(1).lower()
+    if ending in _FILE_EXTENSIONS:
+        return "file"
+    if ending in _SITE_ENDINGS:
+        return "site"
+    return match.group(0)
+
 
 def _starts(words: list[str], phrase: str) -> bool:
     p = phrase.split()
@@ -563,6 +587,7 @@ def addressed(text: str) -> float:
     """P(an English transcript is a request to the computer), from its form."""
     text = text.replace("\u2019", "'").replace("\u2018", "'")
     text = _HYPHEN.sub(_join, text)
+    text = _FILE_OR_SITE.sub(_name_as_context, text)
     best = None
     for s in _SENTENCE.findall(text):
         words = _WORD.findall(s.lower())
