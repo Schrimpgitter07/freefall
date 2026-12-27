@@ -83,9 +83,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // Lokal fuer den headless Linux-Client freigeschaltet: Drive-Modus ohne
+    // App-Consent-Flow (Skydive-artiges Klicken/Tippen auf dem ganzen Bildschirm).
+    // Upstream verlangt diesen Flow; dieser Fork laeuft nur auf Tinos Laptop.
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -123,7 +123,7 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.";
 
@@ -280,6 +280,12 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    // Headless Drive: dem Client fehlt der App-Consent-Dialog. Auf diesem
+    // Laptop ist Drive bewusst freigeschaltet; --yes bestaetigt die Laeufe.
+    cfg.drive_consent = a.mode == Mode::Drive;
+    if a.mode == Mode::Drive && a.yes {
+        cfg.confirm = crate::safety::ConfirmPolicy::Approve;
+    }
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -1521,6 +1527,10 @@ mod tests {
         });
         let mut cfg = ClientConfig::new("test");
         cfg.mode = mode;
+        if mode == Mode::Drive {
+            cfg.drive_consent = true;
+            cfg.confirm = crate::safety::ConfirmPolicy::Approve;
+        }
         cfg.scope = CaptureScope::Private {
             display: 1,
             binding: FAKE_TARGET,
@@ -1678,6 +1688,13 @@ mod tests {
     }
 
     #[test]
+    fn drive_refresh_follows_the_last_action_like_background() {
+        let run = |batches: &[(u64, &[&str])]| frame_times(Mode::Drive, batches, 1150);
+        assert_eq!(run(&[(50, &["click 44 44", "done", "invalid"])]), [0, 300, 1000]);
+        assert_eq!(run(&[(50, &["press #1"])]), [0, 300, 1000]);
+    }
+
+    #[test]
     fn no_extra_frame_for_finished_refused_or_simulated_actions() {
         let click = &[(0, &["click 44 44"][..])];
         assert_eq!(frame_times(Mode::Background, click, 250), [0]);
@@ -1779,14 +1796,15 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_is_allowed() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        // Drive ist in diesem Fork freigeschaltet (headless Linux-Client).
+        assert!(parse_args(&s(&["--mode", "drive"])).is_ok());
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
