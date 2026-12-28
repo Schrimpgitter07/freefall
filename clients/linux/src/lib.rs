@@ -40,6 +40,7 @@ pub mod frames;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
+pub mod opener;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -413,6 +414,7 @@ mod linux {
                         probe: Box::new(ProcProbe),
                         audio_source: None,
                         audio_sink: None,
+                        opener: Some(Box::new(crate::opener::LinuxOpener)),
                     },
                     target,
                     monitor,
@@ -463,6 +465,7 @@ mod linux {
                         probe: Box::new(ProcProbe),
                         audio_source: None,
                         audio_sink: None,
+                        opener: Some(Box::new(crate::opener::LinuxOpener)),
                     },
                     target,
                     monitor,

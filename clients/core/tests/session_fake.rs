@@ -1005,6 +1005,99 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
 }
 
 #[test]
+fn open_url_in_drive_calls_the_opener_with_the_exact_url() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let url = "https://example.com/path?q=1";
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": format!("open \"{url}\""), "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["via"], json!("browser"), "{r:?}");
+    let opened = h.opened.borrow();
+    assert_eq!(opened.len(), 1, "opener was called once");
+    assert_eq!(opened[0], url);
+}
+
+#[test]
+fn open_url_in_dry_run_does_not_call_the_opener() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let url = "https://example.com";
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": format!("open \"{url}\""), "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    assert!(h.opened.borrow().is_empty(), "opener was not called in dry-run");
+}
+
+#[test]
+fn open_non_url_or_invalid_url_is_rejected() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    // Non-URL name (Calculator)
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "open \"Calculator\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(
+        r[0]["error"],
+        json!("bad_command: this client cannot open apps or folders yet")
+    );
+    // Invalid scheme (javascript:...)
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c2", "line": "open \"javascript:alert(1)\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(
+        r[0]["error"],
+        json!("bad_command: this client cannot open apps or folders yet")
+    );
+    // URL with whitespace
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c3", "line": "open \"https://exa mple.com\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(
+        r[0]["error"],
+        json!("bad_command: url contains whitespace or control characters")
+    );
+    // URL without host (https:///path)
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c4", "line": "open \"https:///path\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["error"], json!("bad_command: url has no host"));
+    assert!(h.opened.borrow().is_empty(), "opener was never called");
+}
+
+#[test]
+fn open_url_in_private_scope_is_rejected() {
+    let (mut c, mut brain, h) = session(Mode::Drive, true);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "open \"https://example.com\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["error"], json!("off_target_app"));
+    assert!(h.opened.borrow().is_empty(), "opener was never called in private scope");
+}
+
+#[test]
 fn client_state_never_names_another_app() {
     let (mut c, mut brain, _) = session(Mode::DryRun, true);
     let other = TargetBinding { pid: 7, start_time: 7 };
