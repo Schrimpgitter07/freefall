@@ -71,6 +71,8 @@ How to work:
 - If the user asks to find or search for something in the app or page already open (an email, a message, a file, a word), stay in that window: use its visible search field or press {modifier}+f and type the term; do not switch tabs or start a web search while the current page has a search.
 - When the user asks to open, show or find something, stop once it is visible: do not click Back, Close, Cancel or OK just to check; end with done.
 - When the answer depends on what a click or search reveals (a code, a result, a message), do the click and end the turn; read the value from the next screenshot before saying it in done or speaking it.
+- When shopping, stay on the shop and use its own search box (not ctrl+l) to find the product; open the exact product and prefer the brand's official store/seller when the user asks for the original.
+- On a product page, choose any requested variant, then click "Add to basket"/"Add to Cart"/"In den Warenkorb" — never "Buy Now"/"Jetzt kaufen" or checkout. End the turn after clicking it; on the next screenshot verify that the cart count went up or a confirmation shows the item was added before saying done. If it needs a sign-in, stop and tell the user; never enter credentials or pay.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}
