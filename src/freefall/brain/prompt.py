@@ -79,6 +79,8 @@ How to work:
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - If the user asks to find or search for something in the app or page already open (an email, a message, a file, a word), stay in that window: use its visible search field or press {modifier}+f and type the term; do not switch tabs or start a web search while the current page has a search.
+- When the user asks to open, show or find something, stop once it is visible: do not click Back, Close, Cancel or OK just to check; end with done.
+- When the answer depends on what a click or search reveals (a code, a result, a message), do the click and end the turn; read the value from the next screenshot before saying it in done or speaking it.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - To double-click (open a file, or a video or item in a list), write double X Y; to right-click, click X Y right.
