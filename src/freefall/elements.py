@@ -169,6 +169,21 @@ class ElementTable:
             parts.append(s)
         return "; ".join(parts)
 
+    def has_text(self, needle: str) -> bool:
+        """True when any visible (non-covered, non-offscreen) element in the
+        table contains `needle` (case-insensitive, collapsed whitespace)."""
+        want = " ".join(needle.split()).casefold()
+        if not want:
+            return False
+        for el in self.elements.values():
+            if el.get("covered") or el.get("offscreen"):
+                continue
+            for key in TEXT_KEYS:
+                val = el.get(key)
+                if isinstance(val, str) and want in " ".join(val.split()).casefold():
+                    return True
+        return False
+
 
 def parse_table(data: dict) -> ElementTable:
     """Validate an `ax.elements` payload. Raises ValueError when malformed.
@@ -305,6 +320,24 @@ class ElementStore:
         while self.latest is None or self.latest is previous:
             self._replaced.clear()
             await self._replaced.wait()
+        return self.latest
+
+    async def wait_next(self, previous_received: int, timeout: float) -> ElementTable | None:
+        """Wait up to `timeout` for any `ax.elements` update after `previous_received`."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while self.received <= previous_received:
+            left = end - loop.time()
+            if left <= 0:
+                return self.latest
+            self._changed.clear()
+            if self.received > previous_received:
+                break
+            try:
+                async with asyncio.timeout(left):  # not wait_for: see tests/test_no_wait_for.py
+                    await self._changed.wait()
+            except TimeoutError:
+                break
         return self.latest
 
     async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:

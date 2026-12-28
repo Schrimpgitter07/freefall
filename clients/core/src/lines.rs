@@ -72,6 +72,13 @@ pub enum Line {
     Wait {
         ms: u64,
     },
+    /// `wait for "text" [MS]` (present=true) or `wait gone "text" [MS]` (present=false).
+    /// Clients only see the brain-resolved `wait 0`; parsed for parity/safety.
+    WaitText {
+        present: bool,
+        text: String,
+        ms: u64,
+    },
     PressElement {
         n: u32,
     },
@@ -95,6 +102,8 @@ pub enum Line {
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
+pub const DEFAULT_WAIT_TEXT_MS: u64 = 5_000;
+pub const MAX_WAIT_TEXT_CHARS: usize = 200;
 pub const MAX_OPEN_CHARS: usize = 200;
 
 impl Line {
@@ -115,7 +124,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::WaitText { .. })
     }
 }
 
