@@ -43,6 +43,7 @@ from .commands import MAX_TYPE_CHARS, element_name, quote
 from .elements import SECURE_ROLES
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
 from .open_links import instant_link, link_error
+from .open_sites import quick_web_url
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -434,6 +435,9 @@ def match(
         t, dx, dy = last_scroll
         if 0 <= now - t <= REPEAT_WINDOW_S and (dx or dy):
             return Intent("repeat", dx=dx, dy=dy, scale=0.5 if m.group(2) else 1.0)
+
+    if url := quick_web_url(s):
+        return Intent("open", text=url)
     return None
 
 
