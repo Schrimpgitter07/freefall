@@ -277,6 +277,7 @@ fn xvfb_end_to_end() {
             yes: false,
             show_password_managers: false,
             live: false,
+            talk: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();

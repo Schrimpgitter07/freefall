@@ -273,12 +273,12 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text or --live only checks the connection: it builds no
+    // A run without --text, --live or --talk only checks the connection: it builds no
     // screen backend at all (on Wayland that would open the screen-share
     // dialog and a PipeWire stream), so the fake ones stand in and no frame
     // is sent. --fake always uses the fake backends (with fake audio when
     // --live is also given).
-    let result = if a.fake || (a.text.is_none() && !a.live) {
+    let result = if a.fake || (a.text.is_none() && !a.live && !a.talk) {
         let (mut backends, _handles) = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET));
         if a.live {
             backends.audio_source = Some(Box::new(fakes::FakeAudioSource::new()));
