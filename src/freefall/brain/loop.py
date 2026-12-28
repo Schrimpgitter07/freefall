@@ -4757,12 +4757,119 @@ class Brain:
             asks=step.asks,
         )
 
-    async def _wait_line(self, cmd: Command, frame: Frame, verdict: Verdict) -> ExecResult:
-        """`wait MS`, the planner's own wait.
+    def _screen_has_text(self, needle: str, fallback_frame: Frame | None = None) -> bool | None:
+        """Whether the current element table or frame metadata shows `needle`.
 
-        It runs in full, exactly as before (through the executor, so the
-        client's own checks and its wait apply), unless every line after it
-        in this turn or command batch is known (the reply has ended) and none
+        Returns True/False when a table or frame text source is available to
+        judge, or None when neither is present (e.g. no `ax.elements` yet).
+        """
+        want = " ".join(needle.split()).casefold()
+        if not want:
+            return False
+        newest = self.ring.newest() or fallback_frame
+        judged = False
+        if self.elements is not None and newest is not None:
+            table = self.elements.for_frame(newest.width, newest.height)
+            if table is not None:
+                judged = True
+                if table.has_text(needle):
+                    return True
+        if newest is not None and isinstance(newest.meta, dict):
+            for key in ("text", "ocr_text", "screen_text"):
+                val = newest.meta.get(key)
+                if isinstance(val, str):
+                    judged = True
+                    if want in " ".join(val.split()).casefold():
+                        return True
+        return False if judged else None
+
+    async def _wait_for_text(self, cmd: Command, frame: Frame, verdict: Verdict) -> ExecResult:
+        """`wait for "text" [MS]` and `wait gone "text" [MS]` (issue #3508).
+
+        Runs the client's normal `wait 0` checks first, then watches incoming
+        `ax.elements` tables and new frames until the text appears (`for`) or
+        disappears (`gone`), the timeout elapses, or the run stops/interrupts.
+        """
+        res = await self.executor.execute(_flagged(Command("wait", {"ms": 0}, "wait 0", cmd.index), verdict), frame)
+        res.command = cmd
+        if res.error:
+            return res
+
+        want_present = "for" in cmd.args
+        needle = cmd.args["for"] if want_present else cmd.args["gone"]
+        cap = cmd.args["ms"] / 1000
+        t0 = self.clock.now()
+        deadline = t0 + cap
+        looks = 0
+        reason = "timeout"
+
+        def satisfied() -> bool:
+            seen = self._screen_has_text(needle, frame)
+            if want_present:
+                return seen is True
+            # `wait gone`: only satisfied when we can actually inspect a table
+            # or frame text and the text is absent.
+            return seen is False
+
+        while True:
+            looks += 1
+            if self._stopping():
+                reason = "stopped"
+                break
+            if satisfied():
+                reason = "matched"
+                break
+            left = deadline - self.clock.now()
+            if left <= 0:
+                reason = "timeout"
+                break
+            step_wait = min(left, settle.STOP_POLL_S)
+            seq = getattr(self.ring, "seq", 0)
+            waits: list[asyncio.Task] = [
+                asyncio.create_task(
+                    self.ring.wait_for(lambda f, s=seq: f.seq > s or self._stopping(), step_wait)
+                )
+            ]
+            if self.elements is not None and hasattr(self.elements, "wait_next"):
+                prev_received = getattr(self.elements, "received", 0)
+                waits.append(asyncio.create_task(self.elements.wait_next(prev_received, step_wait)))
+            if not self.interrupted.is_set():
+                waits.append(asyncio.create_task(self.interrupted.wait()))
+            try:
+                await asyncio.wait(waits, timeout=step_wait, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waits:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+
+        waited_s = max(0.0, self.clock.now() - t0)
+        step = settle.StepWait(waited_s=waited_s, reason=reason, looks=looks)
+        self._note_wait("wait_text", step)
+        if reason == "stopped":
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+        elif reason == "timeout":
+            if want_present:
+                self.feedback.append(
+                    f"{cmd.as_written} timed out after {cmd.args['ms']} ms: {quote(needle)} did not appear."
+                )
+            else:
+                self.feedback.append(
+                    f"{cmd.as_written} timed out after {cmd.args['ms']} ms: {quote(needle)} is still visible."
+                )
+        res.posted_t = self.clock.now()
+        return res
+
+    async def _wait_line(self, cmd: Command, frame: Frame, verdict: Verdict) -> ExecResult:
+        """`wait MS`, `wait for "text" [MS]`, `wait gone "text" [MS]`, the planner's own wait.
+
+        A text wait (`for` / `gone`) runs in the brain against incoming frames
+        and `ax.elements` tables after passing a `wait 0` check to the client.
+
+        A plain `wait MS` runs in full, exactly as before (through the executor,
+        so the client's own checks and its wait apply), unless every line after
+        it in this turn or command batch is known (the reply has ended) and none
         aims at a screen point or a key: element lines (`press #12`, whose
         target the client re-reads and refuses when it changed), and lines
         that post no input. Only then may it end early, once the screen has
@@ -4770,6 +4877,8 @@ class Brain:
         (settle.wait_line_rule), never later than MS. A pixel click or a key
         after a wait always gets the full wait, and with it the stale-target
         check on a frame that old (server/dispatch.py `stale`)."""
+        if "for" in cmd.args or "gone" in cmd.args:
+            return await self._wait_for_text(cmd, frame, verdict)
         if not settle.may_end_early(self._lines_after()):
             return await self.executor.execute(_flagged(cmd, verdict), frame)
         # The client's checks for the line (mode, frame hold, a stop) run as

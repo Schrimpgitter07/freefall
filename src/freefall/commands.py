@@ -5,6 +5,7 @@ One command per line; a line is executed as soon as its newline arrives.
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
+    wait for "text" [MS] | wait gone "text" [MS]                (wait for text in AX/frame)
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
@@ -112,6 +113,8 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
+DEFAULT_WAIT_TEXT_MS = 5_000
+MAX_WAIT_TEXT_CHARS = 200
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 # How many lines one act call may carry. Every caller that hands lines to the
@@ -302,6 +305,61 @@ def _label(tail: str) -> str | None:
     if len(text) > MAX_LABEL_CHARS or not text.isprintable():
         return None
     return text
+
+
+def _parse_wait_text(rest: str, raw: str, index: int) -> Parsed | None:
+    """Parse `wait for "text" [MS]` or `wait gone "text" [MS]`.
+
+    Returns None when `rest` is not a quoted `for`/`gone` wait form (for
+    example prose like `wait for it`), so the caller keeps the standard
+    `wait needs MS` rejection.
+    """
+    m = re.match(r"^(for|gone)(?:\s+|:)(.*)$", rest, re.I | re.S)
+    if not m:
+        return None
+    mode = m.group(1).lower()
+    tail = m.group(2).strip()
+    if tail.startswith(":"):
+        tail = tail[1:].strip()
+    if not tail or tail[0] not in "\"'":
+        return None
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    q = tail[0]
+    i = 1
+    end = -1
+    while i < len(tail):
+        if tail[i] == "\\":
+            i += 2
+            continue
+        if tail[i] == q:
+            end = i
+            break
+        i += 1
+    if end < 0:
+        return bad("unterminated quoted string")
+    text = _unquote(tail[: end + 1])
+    if not text.strip():
+        return bad(f"wait {mode} needs non-empty text")
+    if len(text) > MAX_WAIT_TEXT_CHARS or not text.isprintable():
+        return bad(f"wait {mode} text must be 1-{MAX_WAIT_TEXT_CHARS} printable chars")
+    after = tail[end + 1 :].strip().lstrip(",").strip()
+    ms = DEFAULT_WAIT_TEXT_MS
+    if after:
+        after_tokens = [t for t in re.split(r"[\s,]+", after) if t]
+        if len(after_tokens) == 2 and after_tokens[1].lower() == "ms":
+            after_tokens = after_tokens[:1]
+        if len(after_tokens) != 1:
+            return bad(f'wait {mode} takes an optional timeout in ms: wait {mode} "text" [MS]')
+        v = _nums(after_tokens, 1)
+        if v is None:
+            return bad("wait needs MS")
+        if not 0 <= v[0] <= MAX_WAIT_MS:
+            return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
+        ms = v[0]
+    return Command("wait", {mode: text, "ms": ms}, raw, index)
 
 
 def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
@@ -536,6 +594,8 @@ def parse_line(
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
 
     if verb == "wait":
+        if (parsed_wait := _parse_wait_text(rest, raw, index)) is not None:
+            return parsed_wait
         v = _nums(tokens, 1)
         if v is None:
             return bad("wait needs MS")
