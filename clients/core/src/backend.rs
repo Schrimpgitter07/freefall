@@ -126,10 +126,33 @@ pub trait Input {
     }
 }
 
+/// PCM16 audio from the microphone, chunk by chunk.
+pub trait AudioSource {
+    /// Start capturing audio at the given sample rate and channel count.
+    fn start(&mut self) -> Result<(), String>;
+    /// Read one chunk of PCM16 data (blocking until some is available).
+    /// Returns an empty vec when the source has ended.
+    fn read(&mut self) -> Result<Vec<u8>, String>;
+    /// Stop capturing.
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+/// PCM16 audio to the speakers, chunk by chunk.
+pub trait AudioSink {
+    /// Start playback at the given sample rate and channel count.
+    fn start(&mut self, rate: u32, channels: u16) -> Result<(), String>;
+    /// Write one chunk of PCM16 data for playback (blocking).
+    fn write(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Stop playback.
+    fn stop(&mut self) -> Result<(), String>;
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    pub audio_source: Option<Box<dyn AudioSource>>,
+    pub audio_sink: Option<Box<dyn AudioSink>>,
 }

@@ -250,6 +250,76 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+/// Fake audio source that records what was started/stopped/read.
+#[derive(Default, Clone)]
+pub struct FakeAudioSource {
+    pub started: std::rc::Rc<std::cell::Cell<bool>>,
+    pub reads: std::rc::Rc<std::cell::Cell<u32>>,
+    pub stopped: std::rc::Rc<std::cell::Cell<bool>>,
+    /// PCM16 data to return on the next read (silence by default).
+    pub chunks: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+}
+
+impl FakeAudioSource {
+    pub fn new() -> Self {
+        FakeAudioSource::default()
+    }
+}
+
+impl crate::backend::AudioSource for FakeAudioSource {
+    fn start(&mut self) -> Result<(), String> {
+        self.started.set(true);
+        Ok(())
+    }
+    fn read(&mut self) -> Result<Vec<u8>, String> {
+        self.reads.set(self.reads.get() + 1);
+        let mut chunks = self.chunks.borrow_mut();
+        if chunks.is_empty() {
+            // Return a 20 ms chunk of silence by default (960 bytes at 24 kHz)
+            Ok(vec![0u8; 960])
+        } else {
+            Ok(chunks.remove(0))
+        }
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.stopped.set(true);
+        Ok(())
+    }
+}
+
+/// Fake audio sink that records what was written.
+#[derive(Default, Clone)]
+pub struct FakeAudioSink {
+    pub started: std::rc::Rc<std::cell::Cell<bool>>,
+    pub written: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    pub stopped: std::rc::Rc<std::cell::Cell<bool>>,
+    pub start_rate: std::rc::Rc<std::cell::Cell<u32>>,
+    pub start_channels: std::rc::Rc<std::cell::Cell<u16>>,
+}
+
+impl FakeAudioSink {
+    pub fn new() -> Self {
+        FakeAudioSink::default()
+    }
+}
+
+impl crate::backend::AudioSink for FakeAudioSink {
+    fn start(&mut self, rate: u32, channels: u16) -> Result<(), String> {
+        self.started.set(true);
+        self.start_rate.set(rate);
+        self.start_channels.set(channels);
+        Ok(())
+    }
+    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        self.written.borrow_mut().push(data.to_vec());
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.stopped.set(true);
+        Ok(())
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
@@ -321,6 +391,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            audio_source: None,
+            audio_sink: None,
         },
         handles,
     )

@@ -2038,3 +2038,110 @@ fn only_full_screen_drive_checks_the_frame_layout() {
         assert!(h.frames_checked.borrow().is_empty(), "{mode:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live (voice) session tests
+// ---------------------------------------------------------------------------
+
+/// A session with fake audio backends, ready to send live.start.
+fn live_session() -> (
+    Client<MemTransport>,
+    Brain,
+    fakes::FakeAudioSource,
+    fakes::FakeAudioSink,
+) {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, _handles) = fakes::backends(None);
+    let source = fakes::FakeAudioSource::new();
+    let sink = fakes::FakeAudioSink::new();
+    backends.audio_source = Some(Box::new(source.clone()));
+    backends.audio_sink = Some(Box::new(sink.clone()));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    (c, brain, source, sink)
+}
+
+#[test]
+fn live_start_is_sent_as_an_event() {
+    // (a) LiveStart wird gesendet
+    let (mut c, mut brain, _source, _sink) = live_session();
+    c.send_live_start(None, Some(true)).unwrap();
+    let (kind, data) = brain.next();
+    assert_eq!(kind, "live.start");
+    assert_eq!(data["speak"], json!(true));
+    assert_eq!(data["provider"], json!(null));
+}
+
+#[test]
+fn live_state_on_starts_audio_and_off_stops_it() {
+    // (b) live.state on/off steuert Audio-Start/Stop
+    let (mut c, mut brain, source, sink) = live_session();
+
+    // live.state on=true: audio starts
+    brain.say("live.state", json!({"on": true, "audio_rate": 24000}));
+    c.pump(T).unwrap();
+    assert!(source.started.get(), "audio source started");
+    assert!(sink.started.get(), "audio sink started");
+    assert!(c.live_running(), "live is running");
+
+    // live.state on=false: audio stops
+    brain.say("live.state", json!({"on": false}));
+    c.pump(T).unwrap();
+    assert!(source.stopped.get(), "audio source stopped");
+    assert!(sink.stopped.get(), "audio sink stopped");
+    assert!(!c.live_running(), "live is not running");
+}
+
+#[test]
+fn audio_in_frame_encoding() {
+    // (c) AudioIn-Framekodierung (Header, seq, 24k-Bytes)
+    // 20 ms of silence at 24 kHz 16-bit mono = 960 bytes
+    let payload = vec![0u8; 960];
+    let frame = media::encode(freefall_client_core::media::MediaKind::AudioIn, 1.5, 42, &payload);
+    let (kind, ts, seq, data) = media::decode(&frame).unwrap();
+    assert_eq!(kind, freefall_client_core::media::MediaKind::AudioIn);
+    assert!((ts - 1.5).abs() < 0.001);
+    assert_eq!(seq, 42);
+    assert_eq!(data.len(), 960);
+    assert_eq!(data, &payload[..]);
+}
+
+#[test]
+fn voice_out_frames_are_written_to_the_audio_sink() {
+    // (d) VoiceOut wird an Sink geschrieben
+    let (mut c, mut brain, _source, sink) = live_session();
+    brain.say("live.state", json!({"on": true, "audio_rate": 24000}));
+    c.pump(T).unwrap();
+    assert!(c.live_running());
+
+    // Send a VoiceOut binary frame
+    let pcm = vec![0u8; 960]; // 20 ms of silence
+    let frame = media::encode(freefall_client_core::media::MediaKind::VoiceOut, 0.0, 1, &pcm);
+    brain.0.send_binary(frame).unwrap();
+    c.pump(T).unwrap();
+    assert_eq!(sink.written.borrow().len(), 1, "one chunk was written to the sink");
+    assert_eq!(sink.written.borrow()[0], pcm, "the sink received the right data");
+}
+
+#[test]
+fn live_state_with_error_ends_the_session() {
+    // (e) Fehlerfall live.state on=false mit error beendet den Lauf
+    let (mut c, mut brain, source, sink) = live_session();
+
+    // Start live
+    brain.say("live.state", json!({"on": true, "audio_rate": 24000}));
+    c.pump(T).unwrap();
+    assert!(c.live_running());
+
+    // Error: live.state on=false with error
+    brain.say("live.state", json!({"on": false, "error": "microphone not found"}));
+    c.pump(T).unwrap();
+    assert!(!c.live_running(), "live stopped");
+    assert_eq!(c.take_live_error(), Some("microphone not found".into()));
+    assert!(source.stopped.get(), "audio source stopped on error");
+    assert!(sink.stopped.get(), "audio sink stopped on error");
+}
