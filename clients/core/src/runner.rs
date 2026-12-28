@@ -42,6 +42,9 @@ pub struct Args {
     pub show_password_managers: bool,
     /// Start a live voice session instead of a --text request.
     pub live: bool,
+    /// Multi-turn talk mode: one session, user requests read as lines from
+    /// stdin (used by the local Whisper + Speaches voice loop).
+    pub talk: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -55,6 +58,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         yes: false,
         show_password_managers: false,
         live: false,
+        talk: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -75,6 +79,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
             "--live" => a.live = true,
+            "--talk" => a.talk = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -97,6 +102,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.live && a.text.is_some() {
         return Err("--live and --text are mutually exclusive: start a live session or send a text request".into());
+    }
+    if a.talk && (a.text.is_some() || a.live) {
+        return Err("--talk is exclusive: no --text or --live together with it".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -130,10 +138,11 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] [--live]
-Without --text or --live, check the brain connection and exit. The default mode is dry-run.
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] [--live] [--talk]
+Without --text, --live or --talk, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.
---live starts a live voice session (replaces --text).";
+--live starts a live voice session (replaces --text).
+--talk keeps one session and reads user requests line by line from stdin (each task gets --seconds).";
 
 /// Handle help and argument errors before opening any desktop backend.
 pub fn cli_args() -> Result<Args, i32> {
@@ -268,7 +277,7 @@ pub fn run_with_output(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    if (a.text.is_some() || a.talk) && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
@@ -331,7 +340,7 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let no_request = a.text.is_none() && !a.live;
+    let no_request = a.text.is_none() && !a.live && !a.talk;
     if no_request {
         output(NO_SCREEN_SENT.into());
         return Ok(());
@@ -368,6 +377,8 @@ pub fn run_with_output(
         let budget = Duration::from_secs(a.seconds.max(300));
         c.send_live_start(None, Some(true))?;
         wait_for_live(&mut c, budget, || start.elapsed())
+    } else if a.talk {
+        talk_loop(&mut c, a, &mut output)
     } else if let Some(text) = &a.text {
         c.send_text(text)?;
         wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
@@ -540,6 +551,92 @@ fn wait_for_task<T: Transport>(
     Err(TASK_TIMEOUT.into())
 }
 
+/// Printed whenever talk mode waits for the next stdin line: a voice loop
+/// outside (Whisper + Speaches) uses it to know the task is over.
+pub const TALK_READY: &str = "talk: ready";
+
+/// Multi-turn talk mode: one session, one task per stdin line. Prints
+/// `talk: ready` whenever the client waits for the next request; an empty
+/// line is skipped, `!quit` ends the session (so does EOF on stdin).
+fn talk_loop<T: Transport>(
+    c: &mut Client<T>,
+    a: &Args,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    use std::io::BufRead;
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    output(TALK_READY.into());
+    loop {
+        // Wait for the next request, keeping the socket read so the brain's
+        // keepalive is answered and a stop file or SIGUSR1 is seen.
+        let line = loop {
+            if c.stopped() {
+                output("stopped: Esc pressed twice".into());
+                return Ok(());
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => break Some(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(e) = c.pump(Duration::from_millis(20)) {
+                        return Err(e);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        let Some(line) = line else { return Ok(()) };
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text == "!quit" {
+            return Ok(());
+        }
+        c.send_text(text)?;
+        let start = Instant::now();
+        let outcome = wait_for_task(c, Duration::from_secs(a.seconds), || start.elapsed());
+        for r in c.results.drain(..) {
+            output(result_line(&r));
+        }
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if let Err(e) = outcome {
+            output(format!("talk: task failed: {e}"));
+            if e == TASK_TIMEOUT {
+                // The brain's job may still be running after our budget: stop
+                // it, so the next request is not refused as busy.
+                c.cancel_task()?;
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until {
+                    match c.pump(Duration::from_millis(100)) {
+                        Ok(Some(BrainEvent::TaskUpdated(_))) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
+        output(TALK_READY.into());
+    }
+}
+
 /// Answer the brain during a live session until it sends live.state on=false
 /// or the budget runs out. Sends audio frames alongside screen frames.
 fn wait_for_live<T: Transport>(
@@ -642,6 +739,14 @@ mod tests {
             ]
         );
         assert!(log_lines("capture", Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn talk_is_its_own_mode_and_excludes_text_and_live() {
+        let a = parse_args(&["--talk".into(), "--mode".into(), "drive".into()]).unwrap();
+        assert!(a.talk && !a.live && a.text.is_none());
+        assert_eq!(parse_args(&["--talk".into(), "--text".into(), "hi".into()]).unwrap_err(), "--talk is exclusive: no --text or --live together with it");
+        assert_eq!(parse_args(&["--talk".into(), "--live".into()]).unwrap_err(), "--talk is exclusive: no --text or --live together with it");
     }
 
     #[test]

@@ -437,6 +437,21 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Stop the task the brain is running for this session (talk mode
+    /// timeout): a NACK with no takeover, like other user input during a
+    /// task, so the brain's turn is free again for the next request.
+    pub fn cancel_task(&mut self) -> Result<(), String> {
+        let released = self.release_input();
+        self.send(
+            ev::INPUT_NACK,
+            &InputNack {
+                scope: NackScope::UserInput,
+                cmd_ids: Vec::new(),
+                released,
+            },
+        )
+    }
+
     /// Send `live.start` to begin a voice session.
     pub fn send_live_start(&mut self, provider: Option<&str>, speak: Option<bool>) -> Result<(), String> {
         self.send(
