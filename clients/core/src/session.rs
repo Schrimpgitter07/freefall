@@ -305,7 +305,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
-        if self.cfg.mode == Mode::Background {
+        // Drive braucht dieselbe schnelle Rueckmeldung wie Background: nach
+        // einem Klick soll das naechste Bild fuer die Verifikation kommen,
+        // ohne bis zum regulaeren 1-Sekunden-Takt zu warten.
+        if matches!(self.cfg.mode, Mode::Background | Mode::Drive) {
             self.background_actions = self.background_actions.saturating_add(1);
         }
     }
