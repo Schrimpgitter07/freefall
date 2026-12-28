@@ -213,6 +213,27 @@ def test_wait_for_text_times_out_cleanly_and_gives_feedback():
     assert "Never Appears" in told and "timed out" in told
 
 
+def test_wait_for_text_without_a_text_table_is_a_plain_wait():
+    """Full-screen Linux clients send no element table: wait the full time and
+    ask the model to check the screenshot instead of claiming the text is absent."""
+    brain, provider, _, _ = make(
+        ['wait for "Added to basket" 200\n', 'done "ok"\n'],
+        app_response_timeout_s=0.05,
+        verify_done=False,
+    )
+    brain.elements = None
+
+    t0 = time.monotonic()
+    res = asyncio.run(brain.run("wait for the basket text"))
+    took = time.monotonic() - t0
+    assert res.status == "done"
+    assert 0.15 <= took < 1.5
+    assert brain.last_wait is not None and brain.last_wait.reason == "timeout"
+    told = "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+    assert "waited 200 ms" in told and "no text table" in told
+    assert "did not appear" not in told
+
+
 def test_wait_gone_times_out_cleanly_and_gives_feedback():
     brain, provider, _, _ = make(
         ['wait gone "Still Busy" 250\n', 'done "ok"\n'],

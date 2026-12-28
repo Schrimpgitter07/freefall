@@ -4802,9 +4802,13 @@ class Brain:
         deadline = t0 + cap
         looks = 0
         reason = "timeout"
+        judged = False
 
         def satisfied() -> bool:
+            nonlocal judged
             seen = self._screen_has_text(needle, frame)
+            if seen is not None:
+                judged = True
             if want_present:
                 return seen is True
             # `wait gone`: only satisfied when we can actually inspect a table
@@ -4850,7 +4854,15 @@ class Brain:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
         elif reason == "timeout":
-            if want_present:
+            if not judged:
+                # No element table and no frame text (e.g. the headless Linux
+                # client in full-screen mode): the wait still gave the page
+                # time to update, but we cannot judge the text ourselves.
+                self.feedback.append(
+                    f"{cmd.as_written} waited {cmd.args['ms']} ms; this client sends no text table, "
+                    f"so check the screenshot whether {quote(needle)} appeared."
+                )
+            elif want_present:
                 self.feedback.append(
                     f"{cmd.as_written} timed out after {cmd.args['ms']} ms: {quote(needle)} did not appear."
                 )
