@@ -95,5 +95,6 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         probe: Box::new(probe::WinProbe),
         audio_source: None,
         audio_sink: None,
+        opener: None,
     })
 }

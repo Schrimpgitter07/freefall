@@ -117,6 +117,11 @@ pub trait AudioSink {
     fn stop(&mut self) -> Result<(), String>;
 }
 
+/// Can open applications or URLs.
+pub trait Opener {
+    fn open_url(&self, url: &str) -> Result<(), String>;
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
@@ -125,4 +130,5 @@ pub struct Backends {
     pub probe: Box<dyn ProcessProbe>,
     pub audio_source: Option<Box<dyn AudioSource>>,
     pub audio_sink: Option<Box<dyn AudioSink>>,
+    pub opener: Option<Box<dyn Opener>>,
 }

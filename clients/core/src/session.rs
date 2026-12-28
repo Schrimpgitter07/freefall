@@ -984,15 +984,49 @@ impl<T: Transport> Client<T> {
     /// have no launcher yet, so acting says so instead of acknowledging it.
     fn open(&self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
-        {
-            return Err("off_target_app".into());
+        if name.starts_with("http://") || name.starts_with("https://") {
+            // URL validation.
+            if name.len() > 2048 {
+                return Err("bad_command: url too long".into());
+            }
+            if name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err("bad_command: url contains whitespace or control characters".into());
+            }
+            // Must have a visible host after the scheme.
+            let after_scheme = name
+                .strip_prefix("https://")
+                .or_else(|| name.strip_prefix("http://"))
+                .unwrap();
+            if after_scheme.is_empty() || after_scheme.starts_with('/') {
+                return Err("bad_command: url has no host".into());
+            }
+            // Private scope: reject (off-target).
+            if let CaptureScope::Private { .. } = &self.cfg.scope {
+                return Err("off_target_app".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            }
+            // Acting mode: open via the opener backend.
+            match &self.b.opener {
+                Some(opener) => {
+                    opener.open_url(name)?;
+                    Ok(json!({ "via": "browser" }))
+                }
+                None => Err("bad_command: no opener backend available".into()),
+            }
+        } else {
+            // Non-URL name: existing behaviour.
+            if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
+                && app(name) != app(target)
+            {
+                return Err("off_target_app".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            }
+            Err("bad_command: this client cannot open apps or folders yet".into())
         }
-        if self.cfg.mode == Mode::DryRun {
-            return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
-        }
-        Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

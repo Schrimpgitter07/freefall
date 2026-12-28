@@ -277,6 +277,17 @@ impl crate::backend::AudioSink for FakeAudioSink {
     }
 }
 
+pub struct FakeOpener {
+    pub opened: Rc<RefCell<Vec<String>>>,
+}
+
+impl crate::backend::Opener for FakeOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.opened.borrow_mut().push(url.to_string());
+        Ok(())
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
@@ -294,6 +305,7 @@ pub struct FakeHandles {
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    pub opened: Rc<RefCell<Vec<String>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -312,6 +324,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let opener = FakeOpener { opened: Rc::default() };
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
@@ -328,6 +341,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         plans: capture.plans.clone(),
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
+        opened: opener.opened.clone(),
     };
     (
         Backends {
@@ -337,6 +351,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             probe: Box::new(probe),
             audio_source: None,
             audio_sink: None,
+            opener: Some(Box::new(opener)),
         },
         handles,
     )
