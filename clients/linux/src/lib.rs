@@ -33,6 +33,7 @@
 //! mapping, portal parsing) are pure and tested on any OS.
 
 pub mod atspi;
+pub mod audio;
 pub mod ax;
 pub mod display;
 pub mod frames;
@@ -199,7 +200,19 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+    let mut real = real_backends(a.mode, a.private.as_deref())?;
+    if a.live {
+        match audio::check_binaries() {
+            Ok(()) => {
+                real.backends.audio_source = Some(Box::new(audio::PwRecordSource::new()?));
+                real.backends.audio_sink = Some(Box::new(audio::PwPlaySink::new()?));
+            }
+            Err(e) => {
+                // If pw-record/pw-play are missing, give a clear error and bail.
+                return Err(format!("--live needs PipeWire CLI tools: {e}"));
+            }
+        }
+    }
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
@@ -255,11 +268,17 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
-    // backend at all (on Wayland that would open the screen-share dialog and
-    // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
-        let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+    // A run without --text or --live only checks the connection: it builds no
+    // screen backend at all (on Wayland that would open the screen-share
+    // dialog and a PipeWire stream), so the fake ones stand in and no frame
+    // is sent. --fake always uses the fake backends (with fake audio when
+    // --live is also given).
+    let result = if a.fake || (a.text.is_none() && !a.live) {
+        let (mut backends, _handles) = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET));
+        if a.live {
+            backends.audio_source = Some(Box::new(fakes::FakeAudioSource::new()));
+            backends.audio_sink = Some(Box::new(fakes::FakeAudioSink::new()));
+        }
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
         run_real(&a, print)
@@ -387,6 +406,8 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        audio_source: None,
+                        audio_sink: None,
                     },
                     target,
                     monitor,
@@ -434,6 +455,8 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        audio_source: None,
+                        audio_sink: None,
                     },
                     target,
                     monitor,

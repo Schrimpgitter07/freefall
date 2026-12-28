@@ -117,7 +117,7 @@ pub const BRAIN_TO_CLIENT: [&str; 20] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -369,6 +369,14 @@ pub struct AxResult {
     pub frame: Option<[u32; 2]>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
 // ------------------------------------------------------------------ brain -> client
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -478,6 +486,26 @@ pub struct AxQuery {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    #[serde(rename = "on")]
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(rename = "final", default)]
+    pub final_: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
@@ -495,6 +523,8 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
     Other(String),
 }
 
@@ -523,6 +553,8 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

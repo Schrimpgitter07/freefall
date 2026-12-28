@@ -40,6 +40,8 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Start a live voice session instead of a --text request.
+    pub live: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        live: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,6 +74,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--live" => a.live = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -90,6 +94,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
         return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
+    }
+    if a.live && a.text.is_some() {
+        return Err("--live and --text are mutually exclusive: start a live session or send a text request".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -123,9 +130,10 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
-Without --text, check the brain connection and exit. The default mode is dry-run.
---fake uses a simulated desktop. It does not select an offline model.";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] [--live]
+Without --text or --live, check the brain connection and exit. The default mode is dry-run.
+--fake uses a simulated desktop. It does not select an offline model.
+--live starts a live voice session (replaces --text).";
 
 /// Handle help and argument errors before opening any desktop backend.
 pub fn cli_args() -> Result<Args, i32> {
@@ -323,10 +331,11 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    let no_request = a.text.is_none() && !a.live;
+    if no_request {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -354,9 +363,17 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = if a.live {
+        let budget = Duration::from_secs(a.seconds.max(300));
+        c.send_live_start(None, Some(true))?;
+        wait_for_live(&mut c, budget, || start.elapsed())
+    } else if let Some(text) = &a.text {
+        c.send_text(text)?;
+        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    } else {
+        unreachable!()
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -521,6 +538,85 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// Answer the brain during a live session until it sends live.state on=false
+/// or the budget runs out. Sends audio frames alongside screen frames.
+fn wait_for_live<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    const PERIOD: Duration = Duration::from_secs(1);
+    const POLL: Duration = Duration::from_millis(100);
+
+    // Wait for live.state on=true (the brain acknowledging the live start).
+    let wait_start = elapsed();
+    while !c.live_running() && elapsed() - wait_start < Duration::from_secs(10) {
+        c.pump(POLL)?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(err) = c.take_live_error() {
+            return Err(err);
+        }
+    }
+    if !c.live_running() {
+        return Err("live session did not start (no live.state from the brain)".into());
+    }
+
+    let mut last_frame = elapsed();
+    loop {
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
+        if remaining.is_zero() {
+            break;
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(err) = c.take_live_error() {
+            return Err(err);
+        }
+        if !c.live_running() {
+            return Ok(()); // clean exit
+        }
+
+        let timeout = remaining.min(PERIOD).min(POLL);
+        c.pump(timeout)?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(err) = c.take_live_error() {
+            return Err(err);
+        }
+        if !c.live_running() {
+            return Ok(());
+        }
+
+        // Send one audio chunk (non-blocking if nothing to read).
+        let _ = c.send_audio()?;
+
+        let now = elapsed();
+        if now >= budget {
+            break;
+        }
+
+        // Regular screen capture at ~1 fps.
+        if now.saturating_sub(last_frame) >= PERIOD {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
+            if !c.live_running() {
+                return Ok(());
+            }
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
+    Err("live session timed out".into())
 }
 
 #[cfg(test)]

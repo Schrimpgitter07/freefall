@@ -230,6 +230,10 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Whether a live audio session is active (live.state on=true received).
+    live_running: bool,
+    /// Error from live.state, if any; the session should end with it.
+    live_error: Option<String>,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -276,6 +280,8 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            live_running: false,
+            live_error: None,
         }
     }
 
@@ -302,6 +308,16 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether a live audio session is active.
+    pub fn live_running(&self) -> bool {
+        self.live_running
+    }
+
+    /// The live error, if any. Resets it to None.
+    pub fn take_live_error(&mut self) -> Option<String> {
+        self.live_error.take()
     }
 
     fn record_action(&mut self) {
@@ -419,6 +435,38 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Send `live.start` to begin a voice session.
+    pub fn send_live_start(&mut self, provider: Option<&str>, speak: Option<bool>) -> Result<(), String> {
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider: provider.map(String::from),
+                speak,
+            },
+        )
+    }
+
+    /// Read one chunk from the audio source and send it as a binary AudioIn
+    /// media frame. Returns Ok(false) when live is not running or there is no
+    /// audio source. The chunk is sent with the next seq number.
+    pub fn send_audio(&mut self) -> Result<bool, String> {
+        if !self.live_running {
+            return Ok(false);
+        }
+        let Some(source) = &mut self.b.audio_source else {
+            return Ok(false);
+        };
+        let pcm = source.read()?;
+        if pcm.is_empty() {
+            return Ok(false);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, &pcm))?;
+        Ok(true)
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -565,7 +613,18 @@ impl<T: Transport> Client<T> {
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(data)) => {
+                if let Ok((kind, _ts, _seq, payload)) = media::decode(&data) {
+                    if kind == MediaKind::VoiceOut {
+                        if let Some(sink) = &mut self.b.audio_sink {
+                            sink.write(payload).unwrap_or_else(|e| {
+                                self.log.push(format!("audio sink write: {e}"));
+                            });
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -630,6 +689,39 @@ impl<T: Transport> Client<T> {
                         frame,
                     },
                 )?;
+            }
+            BrainEvent::LiveState(s) => {
+                if s.on {
+                    if let Some(source) = &mut self.b.audio_source {
+                        source.start().unwrap_or_else(|e| {
+                            self.log.push(format!("audio source start: {e}"));
+                        });
+                    }
+                    if let Some(sink) = &mut self.b.audio_sink {
+                        sink.start(24000, 1).unwrap_or_else(|e| {
+                            self.log.push(format!("audio sink start: {e}"));
+                        });
+                    }
+                    self.live_running = true;
+                } else {
+                    if let Some(source) = &mut self.b.audio_source {
+                        source.stop().unwrap_or_else(|e| {
+                            self.log.push(format!("audio source stop: {e}"));
+                        });
+                    }
+                    if let Some(sink) = &mut self.b.audio_sink {
+                        sink.stop().unwrap_or_else(|e| {
+                            self.log.push(format!("audio sink stop: {e}"));
+                        });
+                    }
+                    self.live_running = false;
+                    if let Some(err) = &s.error {
+                        self.live_error = Some(err.clone());
+                    }
+                }
+            }
+            BrainEvent::LiveTranscript(t) => {
+                self.said.push(format!("transcript {}: {}", t.role, t.text));
             }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
