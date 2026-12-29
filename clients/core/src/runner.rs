@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
-//!                  [--yes] [--show-password-managers]
+//!                  [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]
+//!                  [--yes] [--show-password-managers] [--live] [--talk] [--ask-confirm]
 //! ```
 //!
 //! Password manager windows are blacked out of every frame unless
@@ -45,6 +45,8 @@ pub struct Args {
     /// Multi-turn talk mode: one session, user requests read as lines from
     /// stdin (used by the local Whisper + Speaches voice loop).
     pub talk: bool,
+    /// Ask for confirmation on each request in talk mode (ja/nein/immer responses).
+    pub ask_confirm: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -59,6 +61,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         show_password_managers: false,
         live: false,
         talk: false,
+        ask_confirm: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -80,6 +83,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--show-password-managers" => a.show_password_managers = true,
             "--live" => a.live = true,
             "--talk" => a.talk = true,
+            "--ask-confirm" => a.ask_confirm = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -108,6 +112,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    if a.ask_confirm && !a.talk {
+        return Err("--ask-confirm only works together with --talk".into());
     }
     Ok(a)
 }
@@ -138,11 +145,12 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] [--live] [--talk]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] [--live] [--talk] [--ask-confirm]
 Without --text, --live or --talk, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.
 --live starts a live voice session (replaces --text).
---talk keeps one session and reads user requests line by line from stdin (each task gets --seconds).";
+--talk keeps one session and reads user requests line by line from stdin (each task gets --seconds).
+--ask-confirm asks for confirmation in talk mode (ja/nein/immer responses).";
 
 /// Handle help and argument errors before opening any desktop backend.
 pub fn cli_args() -> Result<Args, i32> {
@@ -303,6 +311,7 @@ pub fn run_with_output(
     if a.mode == Mode::Drive && a.yes {
         cfg.confirm = crate::safety::ConfirmPolicy::Approve;
     }
+    cfg.confirm_ask = a.talk && a.ask_confirm;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -667,10 +676,43 @@ fn talk_loop<T: Transport>(
     loop {
         // Wait for the next request, keeping the socket read so the brain's
         // keepalive is answered and a stop file or SIGUSR1 is seen.
+        // Also handle any pending confirms from previous task.
         let line = loop {
             if c.stopped() {
                 output("stopped: Esc pressed twice".into());
                 return Ok(());
+            }
+            // Handle pending confirmations (from --ask-confirm in talk mode)
+            while !c.pending_confirms.is_empty() {
+                let summary = c.pending_confirms[0].summary.clone();
+                output(format!("talk: confirm {summary}"));
+                let response = rx.recv_timeout(Duration::from_secs(90));
+                let response = match response {
+                    Ok(l) => l.trim().to_lowercase(),
+                    Err(_) => {
+                        // Timeout on confirm response
+                        let _ = c.answer_confirm(false);
+                        output("talk: confirm timeout".into());
+                        break; // Continue waiting for more input
+                    }
+                };
+                match response.as_str() {
+                    "ja" => {
+                        c.answer_confirm(true)?;
+                    }
+                    "nein" => {
+                        c.answer_confirm(false)?;
+                    }
+                    "immer" => {
+                        c.answer_confirm(true)?;
+                        c.approve_always()?;
+                    }
+                    _ => {
+                        // Unknown response, re-output the confirm prompt
+                        output(format!("talk: confirm {summary}"));
+                        continue;
+                    }
+                }
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => break Some(line),
@@ -690,9 +732,15 @@ fn talk_loop<T: Transport>(
         if text == "!quit" {
             return Ok(());
         }
+        if text == "!stop" {
+            c.cancel_task()?;
+            output(TALK_READY.into());
+            continue;
+        }
         c.send_text(text)?;
         let start = Instant::now();
-        let outcome = wait_for_task(c, Duration::from_secs(a.seconds), || start.elapsed());
+        // Wait for task, also polling stdin for !stop
+        let cancelled_by_user = wait_task_talk(c, &rx, Duration::from_secs(a.seconds), || start.elapsed());
         for r in c.results.drain(..) {
             output(result_line(&r));
         }
@@ -702,27 +750,87 @@ fn talk_loop<T: Transport>(
         for line in log_lines("log", c.log.drain(..)) {
             output(line);
         }
-        if let Err(e) = outcome {
-            output(format!("talk: task failed: {e}"));
-            if e == TASK_TIMEOUT {
-                // The brain's job may still be running after our budget: stop
-                // it, so the next request is not refused as busy.
-                c.cancel_task()?;
-                let until = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < until {
-                    match c.pump(Duration::from_millis(100)) {
-                        Ok(Some(BrainEvent::TaskUpdated(_))) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
-            }
-        }
-        if c.stopped() {
+        if cancelled_by_user {
+            output("talk: task cancelled".into());
+        } else if c.stopped() {
             output("stopped: Esc pressed twice".into());
             return Ok(());
         }
         output(TALK_READY.into());
     }
+}
+
+/// Wait for a task in talk mode, also polling stdin for user cancel.
+/// Returns true if the user cancelled via !stop, false otherwise.
+fn wait_task_talk<T: Transport>(
+    c: &mut Client<T>,
+    rx: &std::sync::mpsc::Receiver<String>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> bool {
+    use std::sync::mpsc;
+    const TASK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+    let mut cancelled_by_user = false;
+
+    loop {
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
+        if remaining.is_zero() {
+            // Timeout - need to cancel the task
+            c.cancel_task().ok();
+            return false; // Not user cancelled, just timeout
+        }
+
+        // Try to read stdin
+        match rx.try_recv() {
+            Ok(line) => {
+                let text = line.trim();
+                if text == "!stop" {
+                    cancelled_by_user = true;
+                    // cancel_task will be called after the loop
+                    break;
+                }
+                // Other input during task is ignored (it will be handled in the main loop)
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+
+        // Check if stopped (Esc twice)
+        if c.stopped() {
+            return false;
+        }
+
+        // Pump with remaining budget
+        let timeout = remaining.min(TASK_CHECK_INTERVAL);
+        match c.pump(timeout) {
+            Ok(Some(BrainEvent::TaskUpdated(t))) => match t.state.as_str() {
+                "done" => return false, // Task completed normally
+                "stopped" => return false, // Task was stopped by brain
+                _ => {}
+            },
+            Ok(Some(BrainEvent::Error(e))) if REFUSED_REQUEST.contains(&e.code.as_str()) => {
+                return false;
+            }
+            _ => {}
+        }
+
+        if c.stopped() {
+            return false;
+        }
+
+        // Check if we need to pump more for frame capture
+        let now = elapsed();
+        if now >= budget {
+            c.cancel_task().ok();
+            return false; // Timeout
+        }
+    }
+
+    if cancelled_by_user {
+        c.cancel_task().ok();
+    }
+    cancelled_by_user
 }
 
 /// Answer the brain during a live session until it sends live.state on=false
@@ -835,6 +943,21 @@ mod tests {
         assert!(a.talk && !a.live && a.text.is_none());
         assert_eq!(parse_args(&["--talk".into(), "--text".into(), "hi".into()]).unwrap_err(), "--talk is exclusive: no --text or --live together with it");
         assert_eq!(parse_args(&["--talk".into(), "--live".into()]).unwrap_err(), "--talk is exclusive: no --text or --live together with it");
+    }
+
+    #[test]
+    fn ask_confirm_needs_talk() {
+        let a = parse_args(&s(&["--talk", "--ask-confirm"])).unwrap();
+        assert!(a.talk && a.ask_confirm);
+        assert!(!parse_args(&s(&["--talk"])).unwrap().ask_confirm);
+        assert_eq!(
+            parse_args(&s(&["--ask-confirm"])).unwrap_err(),
+            "--ask-confirm only works together with --talk"
+        );
+        assert_eq!(
+            parse_args(&s(&["--ask-confirm", "--text", "hi"])).unwrap_err(),
+            "--ask-confirm only works together with --talk"
+        );
     }
 
     #[test]
