@@ -23,6 +23,13 @@ use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport, deadline_after};
 use crate::typed::without_typed_text;
 
+/// A confirmation request held back for the talk loop to ask the user
+/// when `--ask-confirm` is enabled in talk mode.
+pub struct PendingConfirm {
+    pub confirm_id: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
@@ -31,6 +38,9 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// When true in talk mode: hold confirm requests for the talk loop
+    /// to ask the user via stdin (ja/nein/immer responses).
+    pub confirm_ask: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -51,6 +61,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirm_ask: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
@@ -213,6 +224,9 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Pending confirmations held for the talk loop when --ask-confirm is set
+    /// (populated by handle when confirm.ask is true and client not stopped).
+    pub pending_confirms: Vec<PendingConfirm>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// The id of the last command this client ran (`ax_focus.after_cmd`).
@@ -273,6 +287,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            pending_confirms: Vec::new(),
             refusals: Vec::new(),
             last_ran: None,
             last_ran_at: None,
@@ -450,6 +465,42 @@ impl<T: Transport> Client<T> {
                 released,
             },
         )
+    }
+
+    /// Answer a held confirmation when `--ask-confirm` is enabled in talk mode.
+    /// Removes the oldest pending confirm and sends the reply to the brain.
+    /// Returns an error if no pending confirm exists (avoids double-answering).
+    pub fn answer_confirm(&mut self, approved: bool) -> Result<(), String> {
+        if self.pending_confirms.is_empty() {
+            return Err("no pending confirm".into());
+        }
+        let pending = self.pending_confirms.remove(0);
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: pending.confirm_id,
+                approved,
+            },
+        )
+    }
+
+    /// Answer all held confirmations with `approved = true`, set the client's
+    /// confirm policy to Approve, and disable ask-confirm mode.
+    /// Used when the user says "immer" (always).
+    pub fn approve_always(&mut self) -> Result<(), String> {
+        let pending = std::mem::take(&mut self.pending_confirms);
+        for p in pending {
+            self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id: p.confirm_id,
+                    approved: true,
+                },
+            )?;
+        }
+        self.cfg.confirm = ConfirmPolicy::Approve;
+        self.cfg.confirm_ask = false;
+        Ok(())
     }
 
     /// Send `live.start` to begin a voice session.
@@ -670,7 +721,18 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                // When confirm_ask is enabled and client is not stopped, hold
+                // the confirmation for the talk loop to ask the user.
+                if self.cfg.confirm_ask && !self.stopped() {
+                    self.pending_confirms.push(PendingConfirm {
+                        confirm_id: r.confirm_id.clone(),
+                        summary: r.summary.clone(),
+                    });
+                    self.log
+                        .push(without_typed_text(&format!("confirm asked: {}", r.summary)));
+                    return Ok(());
+                }
+                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped();
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -1312,5 +1374,176 @@ mod tests {
         let err = c.start(Duration::from_millis(30)).expect_err("nothing was sent");
         assert!(err.contains("no session.created"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A client with `confirm_ask` on, and the brain end of the same pair.
+    fn ask_client() -> (
+        Client<crate::transport::MemTransport>,
+        crate::transport::MemTransport,
+    ) {
+        let (transport, brain) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.confirm_ask = true;
+        (Client::new(cfg, transport, backends), brain)
+    }
+
+    fn started_ask_client() -> (
+        Client<crate::transport::MemTransport>,
+        crate::transport::MemTransport,
+    ) {
+        let (mut c, mut brain) = ask_client();
+        created(&mut brain);
+        c.start(Duration::from_secs(1)).unwrap();
+        // Drain the session.create the client sent at start: the tests below
+        // read the next thing the brain receives after a confirm.request.
+        let _ = brain.recv(Duration::from_millis(200)).unwrap();
+        (c, brain)
+    }
+
+    /// One `confirm.request` from the brain, then the next thing the brain
+    /// received: None when nothing arrived within `wait`.
+    fn confirm_round(
+        brain: &mut crate::transport::MemTransport,
+        c: &mut Client<crate::transport::MemTransport>,
+        confirm_id: &str,
+        summary: &str,
+        wait: Duration,
+    ) -> Option<serde_json::Value> {
+        let request = json!({"confirm_id": confirm_id, "summary": summary, "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        answer_from(brain, wait)
+    }
+
+    /// The next text message the brain received within `wait`, as JSON.
+    fn answer_from(
+        brain: &mut crate::transport::MemTransport,
+        wait: Duration,
+    ) -> Option<serde_json::Value> {
+        match brain.recv(wait).unwrap() {
+            Some(crate::transport::Incoming::Text(t)) => Some(serde_json::from_str(&t).unwrap()),
+            Some(other) => panic!("unexpected brain message: {other:?}"),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn a_held_confirm_sends_no_reply_until_the_user_answers() {
+        let (mut c, mut brain) = started_ask_client();
+        let id = "k_1";
+        let summary = "send it";
+        // The brain sends confirm.request: the client only holds it.
+        let request = json!({"confirm_id": id, "summary": summary, "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(c.pending_confirms.len(), 1, "the request is held for the user");
+        assert_eq!(c.pending_confirms[0].confirm_id, id);
+        assert_eq!(c.pending_confirms[0].summary, summary);
+        assert!(
+            answer_from(&mut brain, Duration::from_millis(100)).is_none(),
+            "a held confirm is not answered before the user speaks"
+        );
+        // The user says yes: the reply carries the same id and approved=true.
+        c.answer_confirm(true).unwrap();
+        assert!(c.pending_confirms.is_empty(), "the held confirm is used up");
+        let reply = answer_from(&mut brain, Duration::from_millis(500)).expect("a confirm.reply was sent");
+        assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+        assert_eq!(reply["data"]["confirm_id"], id);
+        assert_eq!(reply["data"]["approved"], true);
+    }
+
+    #[test]
+    fn a_held_confirm_can_be_refused() {
+        let (mut c, mut brain) = started_ask_client();
+        let request = json!({"confirm_id": "k_2", "summary": "delete it", "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(c.pending_confirms.len(), 1);
+        c.answer_confirm(false).unwrap();
+        let reply = answer_from(&mut brain, Duration::from_millis(500)).expect("a confirm.reply was sent");
+        assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+        assert_eq!(reply["data"]["confirm_id"], "k_2");
+        assert_eq!(reply["data"]["approved"], false);
+    }
+
+    #[test]
+    fn approve_always_answers_held_confirms_and_turns_ask_off() {
+        let (mut c, mut brain) = started_ask_client();
+        // Two held confirmations: the first answered, the second still pending.
+        for (id, summary) in [("k_1", "first"), ("k_2", "second")] {
+            let request = json!({"confirm_id": id, "summary": summary, "countdown_s": 5.0});
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+                .unwrap();
+            c.pump(Duration::from_millis(100)).unwrap();
+        }
+        assert_eq!(c.pending_confirms.len(), 2);
+        c.answer_confirm(true).unwrap();
+        let first = answer_from(&mut brain, Duration::from_millis(500)).unwrap();
+        assert_eq!(first["data"]["confirm_id"], "k_1");
+        assert_eq!(first["data"]["approved"], true);
+        // "immer": the remaining held confirm is approved and ask mode ends.
+        c.approve_always().unwrap();
+        assert!(c.pending_confirms.is_empty(), "all held confirms are answered");
+        assert_eq!(c.cfg.confirm, ConfirmPolicy::Approve);
+        assert!(!c.cfg.confirm_ask);
+        let second = answer_from(&mut brain, Duration::from_millis(500)).unwrap();
+        assert_eq!(second["data"]["confirm_id"], "k_2");
+        assert_eq!(second["data"]["approved"], true);
+        // A later confirm.request is now approved at once, nothing held.
+        let request = json!({"confirm_id": "k_3", "summary": "third", "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(c.pending_confirms.is_empty(), "ask mode is off");
+        let third = answer_from(&mut brain, Duration::from_millis(500)).unwrap();
+        assert_eq!(third["data"]["confirm_id"], "k_3");
+        assert_eq!(third["data"]["approved"], true);
+    }
+
+    #[test]
+    fn a_stopped_client_refuses_a_confirm_at_once_without_holding_it() {
+        let (mut c, mut brain) = started_ask_client();
+        // Esc twice stops the session: from then on nothing is asked.
+        c.on_user_event(crate::safety::UserEvent {
+            kind: crate::safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 0.0,
+        })
+        .unwrap();
+        c.on_user_event(crate::safety::UserEvent {
+            kind: crate::safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 0.0,
+        })
+        .unwrap();
+        assert!(c.stopped(), "two Escapes stop the client");
+        // The stop NACKs to the brain; drain it so the next reply is the confirm.
+        let _ = brain.recv(Duration::from_millis(200)).unwrap();
+        let request = json!({"confirm_id": "k_1", "summary": "send it", "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        assert!(c.pending_confirms.is_empty(), "a stopped client holds nothing");
+        let reply = answer_from(&mut brain, Duration::from_millis(500)).expect("a confirm.reply was sent");
+        assert_eq!(reply["type"], ev::CONFIRM_REPLY);
+        assert_eq!(reply["data"]["confirm_id"], "k_1");
+        assert_eq!(reply["data"]["approved"], false);
+    }
+
+    #[test]
+    fn answer_confirm_without_a_pending_confirm_is_an_error() {
+        let (mut c, _brain) = started_ask_client();
+        assert!(c.answer_confirm(true).is_err(), "nothing to answer");
+        assert!(c.answer_confirm(false).is_err(), "nothing to answer");
     }
 }
