@@ -733,14 +733,21 @@ fn talk_loop<T: Transport>(
             return Ok(());
         }
         if text == "!stop" {
+            // Nothing is running while we wait for the next task; a stray stop
+            // must not print "talk: ready" (that would desync the voice loop).
             c.cancel_task()?;
-            output(TALK_READY.into());
             continue;
         }
         c.send_text(text)?;
         let start = Instant::now();
-        // Wait for task, also polling stdin for !stop
-        let cancelled_by_user = wait_task_talk(c, &rx, Duration::from_secs(a.seconds), || start.elapsed());
+        // Wait for task, also polling stdin for !stop and confirm answers.
+        let cancelled_by_user = wait_task_talk(
+            c,
+            &rx,
+            Duration::from_secs(a.seconds),
+            || start.elapsed(),
+            &mut *output,
+        );
         for r in c.results.drain(..) {
             output(result_line(&r));
         }
@@ -760,16 +767,19 @@ fn talk_loop<T: Transport>(
     }
 }
 
-/// Wait for a task in talk mode, also polling stdin for user cancel.
-/// Returns true if the user cancelled via !stop, false otherwise.
+/// Wait for a task in talk mode, also polling stdin for user cancel and
+/// handling `--ask-confirm` confirmations (`talk: confirm <summary>`, answers
+/// `ja`/`nein`/`immer`). Returns true if the user cancelled via `!stop`.
 fn wait_task_talk<T: Transport>(
     c: &mut Client<T>,
     rx: &std::sync::mpsc::Receiver<String>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
 ) -> bool {
     use std::sync::mpsc;
     const TASK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+    const CONFIRM_TIMEOUT: Duration = Duration::from_secs(90);
     let mut cancelled_by_user = false;
 
     loop {
@@ -781,16 +791,80 @@ fn wait_task_talk<T: Transport>(
             return false; // Not user cancelled, just timeout
         }
 
+        // A confirmation asked by the brain: print the line and wait for the
+        // voice loop's answer (ja/nein/immer) while keeping the socket alive.
+        if let Some(summary) = c.pending_confirms.first().map(|p| p.summary.clone()) {
+            output(format!("talk: confirm {summary}"));
+            let until = Instant::now() + CONFIRM_TIMEOUT;
+            let mut answer: Option<&'static str> = None;
+            while Instant::now() < until {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(line) => {
+                        match line.trim().to_lowercase().as_str() {
+                            "ja" => {
+                                answer = Some("ja");
+                                break;
+                            }
+                            "nein" => {
+                                answer = Some("nein");
+                                break;
+                            }
+                            "immer" => {
+                                answer = Some("immer");
+                                break;
+                            }
+                            "!quit" => {
+                                c.answer_confirm(false).ok();
+                                return true;
+                            }
+                            "!stop" => {
+                                answer = Some("nein");
+                                cancelled_by_user = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if c.pump(Duration::from_millis(20)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            match answer {
+                Some("ja") => {
+                    c.answer_confirm(true).ok();
+                }
+                Some("immer") => {
+                    c.answer_confirm(true).ok();
+                    c.approve_always().ok();
+                }
+                Some("nein") => {
+                    c.answer_confirm(false).ok();
+                }
+                _ => {
+                    output("talk: confirm timeout".into());
+                    c.answer_confirm(false).ok();
+                }
+            }
+            if cancelled_by_user {
+                c.cancel_task().ok();
+                return true;
+            }
+            continue;
+        }
+
         // Try to read stdin
         match rx.try_recv() {
             Ok(line) => {
                 let text = line.trim();
                 if text == "!stop" {
                     cancelled_by_user = true;
-                    // cancel_task will be called after the loop
                     break;
                 }
-                // Other input during task is ignored (it will be handled in the main loop)
+                // Other input during task is ignored (handled in the main loop).
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => break,
