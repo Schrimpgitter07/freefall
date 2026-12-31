@@ -911,14 +911,22 @@ def _parse_cut(
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
 
     if verb == "wait":
-        v = _nums(tokens, 1)
-        if v is None:
-            return bad("wait needs MS")
-        if not 0 <= v[0] <= MAX_WAIT_MS:
-            return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
-        if _trailing_command(tokens[1:]):
-            return bad("wait takes MS and nothing after it: send one command per line")
-        return Command("wait", {"ms": v[0]}, raw, index)
+        # Kompatibilitaet zur Fork-Syntax `wait for "text" [MS]` /
+        # `wait gone "text" [MS]` (upstream: wait_for / wait_gone).
+        m_sem = re.match(r"^(for|gone)(?:\s+|:)(?=\s*[\"'])", rest, re.I)
+        if m_sem:
+            verb = "wait_for" if m_sem.group(1).lower() == "for" else "wait_gone"
+            verb_word = verb
+            rest = rest[m_sem.end():].lstrip()
+        else:
+            v = _nums(tokens, 1)
+            if v is None:
+                return bad("wait needs MS")
+            if not 0 <= v[0] <= MAX_WAIT_MS:
+                return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
+            if _trailing_command(tokens[1:]):
+                return bad("wait takes MS and nothing after it: send one command per line")
+            return Command("wait", {"ms": v[0]}, raw, index)
 
     if verb in {"wait_for", "wait_gone"}:
         if not rest or rest[0] not in "\"'":
