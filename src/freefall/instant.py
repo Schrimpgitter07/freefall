@@ -339,7 +339,7 @@ def match(
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
     if search := re.fullmatch(r"search\s+(youtube|google|github|wikipedia)\s+for\s+(.+)", request, re.I | re.ASCII):
-        query = search[2].strip()
+        query = search[2].strip().rstrip(".")
         if (
             not query
             or not query.isprintable()
